@@ -51,6 +51,9 @@ func rodataCurrent() rodataConfig {
 	// kernel kallsyms table may omit symbols when CONFIG_KALLSYMS_ALL=n
 	ksymsMissing := b2u8(program.KsymsMissing())
 
+	// execve_map is a task storage map, see ExecveMapTaskStorage()
+	execveTaskStorage := b2u8(ExecveMapTaskStorage())
+
 	return rodataConfig{
 		IterNum:           iterNum,
 		UsePerfRingBuf:    usePerfRingBuf,
@@ -58,6 +61,7 @@ func rodataCurrent() rodataConfig {
 		ParentsMapEnabled: parentsMapEnabled,
 		BpfDebugEnabled:   bpfDebugEnabled,
 		KsymsMissing:      ksymsMissing,
+		ExecveTaskStorage: execveTaskStorage,
 	}
 }
 
