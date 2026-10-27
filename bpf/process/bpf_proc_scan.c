@@ -23,7 +23,7 @@ char _license[] __attribute__((section("license"), used)) = "Dual BSD/GPL";
  * scan sees all the host processes even when tetragon runs in a pod without
  * hostPID.
  *
- * The scan is done in two passes:
+ * The scan is done in three passes:
  *  - the first pass walks the processes with the task iterator, which needs
  *    to run under an RCU read lock, and only records the pid and the start
  *    time of each of them in tg_proc_scan_map.
@@ -40,6 +40,11 @@ char _license[] __attribute__((section("license"), used)) = "Dual BSD/GPL";
  *    still reports them as the procfs scan does.
  *    When execve_map is a task storage map, the entry is added from the loop
  *    body rather than from proc_scan_task(), see proc_scan_add().
+ *  - the last pass flags with PROC_SCAN_STALE the recorded processes that
+ *    exited or exec-ed in the meantime.
+ *
+ * Each record carries the execve_map entry of the process, so userspace does
+ * not need to look up execve_map.
  *
  * The execve_map entries are only added once complete, so that until then
  * the processes are handled as with the procfs scan: they have no entry, the
@@ -72,6 +77,8 @@ char _license[] __attribute__((section("license"), used)) = "Dual BSD/GPL";
 #define PROC_SCAN_NOT_IN_MAP 0x4
 /* the cwd is truncated, it has more components than d_path_local() resolves */
 #define PROC_SCAN_CWD_PATH_COMPONENTS 0x8
+/* the process exited, or exec-ed and was reported by the exec hook */
+#define PROC_SCAN_STALE 0x10
 
 struct proc_scan_entry {
 	__u32 pid;
@@ -86,6 +93,8 @@ struct proc_scan_entry {
 	__u32 cwd_len;
 	/* cgroup id and name, used to find the container id */
 	struct msg_k8s kube;
+	/* the execve_map entry */
+	struct execve_map_value value;
 	char cwd[PROC_SCAN_CWD_MAX];
 }; // All fields aligned so no 'packed' attribute.
 
@@ -208,6 +217,7 @@ proc_scan_record(struct task_struct *task, struct proc_scan_heap *heap, __u32 fl
 	entry->pid = value->key.pid;
 	entry->flags = flags;
 	entry->ktime = value->key.ktime;
+	__bpf_memcpy_builtin(&entry->value, value, sizeof(entry->value));
 	entry->auid = __get_auid(task);
 	proc_scan_read_cwd(task, entry);
 	/* task is not current: we run from the second pass of the scan */
@@ -389,6 +399,30 @@ FUNC_INLINE long proc_scan_add(struct task_struct *task, struct proc_scan_heap *
 	return proc_scan_record_task(task, heap);
 }
 
+/* Last pass over a recorded process: checks that its execve_map entry is still
+ * the scanned one.
+ */
+FUNC_INLINE void proc_scan_check(struct proc_scan_entry *entry)
+{
+	struct execve_map_value *curr;
+	struct task_struct *task;
+
+	task = bpf_task_from_pid(entry->pid);
+	if (!task) {
+		entry->flags |= PROC_SCAN_STALE;
+		return;
+	}
+
+	if (EXECVE_MAP_TASK_STORAGE)
+		curr = task_storage_get(&execve_map, task, 0, 0);
+	else
+		curr = execve_map_get_noinit(entry->pid);
+	if (!curr || curr->key.ktime != entry->ktime)
+		entry->flags |= PROC_SCAN_STALE;
+
+	bpf_task_release(task);
+}
+
 SEC("syscall")
 int proc_scan(void *ctx)
 {
@@ -469,6 +503,18 @@ int proc_scan(void *ctx)
 	{
 		idx = i;
 		map_delete_elem(&tg_proc_scan_map, &idx);
+	}
+
+	/* Last pass: flag the recorded processes that changed since. */
+	bpf_for(i, 0, heap->cnt)
+	{
+		entry = map_lookup_elem(&tg_proc_scan_map, &i);
+		if (!entry)
+			continue;
+		/* the processes not in execve_map have no entry to check */
+		if (entry->flags & PROC_SCAN_NOT_IN_MAP)
+			continue;
+		proc_scan_check(entry);
 	}
 	return heap->cnt;
 }
