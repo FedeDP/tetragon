@@ -38,6 +38,8 @@ char _license[] __attribute__((section("license"), used)) = "Dual BSD/GPL";
  *    Processes that could not be added to execve_map (i.e. the map is full)
  *    are recorded too, flagged with PROC_SCAN_NOT_IN_MAP, so that userspace
  *    still reports them as the procfs scan does.
+ *    When execve_map is a task storage map, the entry is added from the loop
+ *    body rather than from proc_scan_task(), see proc_scan_add().
  *
  * The execve_map entries are only added once complete, so that until then
  * the processes are handled as with the procfs scan: they have no entry, the
@@ -106,7 +108,8 @@ struct proc_scan_heap {
 	 * converge.
 	 */
 	__u32 cnt;
-	__u32 pad;
+	/* PROC_SCAN_* flags of the process being added, see proc_scan_add() */
+	__u32 flags;
 	struct execve_map_value value;
 	struct proc_scan_entry entry;
 	struct heap_exe exe;
@@ -176,9 +179,26 @@ FUNC_INLINE void proc_scan_read_cwd(struct task_struct *task, struct proc_scan_e
 		entry->flags |= PROC_SCAN_CWD_PATH_COMPONENTS;
 }
 
+/* Reads the uids and gids in the record, from the cred the caps were read from.
+ */
+FUNC_INLINE void
+proc_scan_read_cred(const struct cred *cred, struct proc_scan_entry *entry)
+{
+	entry->uids[0] = BPF_CORE_READ(cred, uid.val);
+	entry->uids[1] = BPF_CORE_READ(cred, euid.val);
+	entry->uids[2] = BPF_CORE_READ(cred, suid.val);
+	entry->uids[3] = BPF_CORE_READ(cred, fsuid.val);
+	entry->gids[0] = BPF_CORE_READ(cred, gid.val);
+	entry->gids[1] = BPF_CORE_READ(cred, egid.val);
+	entry->gids[2] = BPF_CORE_READ(cred, sgid.val);
+	entry->gids[3] = BPF_CORE_READ(cred, fsgid.val);
+}
+
+/* Records the process, its uids and gids must have been read in heap->entry
+ * already, see proc_scan_read_cred().
+ */
 FUNC_INLINE long
-proc_scan_record(struct task_struct *task, const struct cred *cred,
-		 struct proc_scan_heap *heap, __u32 flags)
+proc_scan_record(struct task_struct *task, struct proc_scan_heap *heap, __u32 flags)
 {
 	struct execve_map_value *value = &heap->value;
 	struct proc_scan_entry *entry = &heap->entry;
@@ -188,14 +208,6 @@ proc_scan_record(struct task_struct *task, const struct cred *cred,
 	entry->pid = value->key.pid;
 	entry->flags = flags;
 	entry->ktime = value->key.ktime;
-	entry->uids[0] = BPF_CORE_READ(cred, uid.val);
-	entry->uids[1] = BPF_CORE_READ(cred, euid.val);
-	entry->uids[2] = BPF_CORE_READ(cred, suid.val);
-	entry->uids[3] = BPF_CORE_READ(cred, fsuid.val);
-	entry->gids[0] = BPF_CORE_READ(cred, gid.val);
-	entry->gids[1] = BPF_CORE_READ(cred, egid.val);
-	entry->gids[2] = BPF_CORE_READ(cred, sgid.val);
-	entry->gids[3] = BPF_CORE_READ(cred, fsgid.val);
 	entry->auid = __get_auid(task);
 	proc_scan_read_cwd(task, entry);
 	/* task is not current: we run from the second pass of the scan */
@@ -254,6 +266,11 @@ proc_scan_args(struct task_struct *task, struct proc_scan_heap *heap)
 		heap->args.len = len;
 }
 
+/* proc_scan_task() return value when the process entry must be added to the
+ * task storage execve_map by proc_scan_add().
+ */
+#define PROC_SCAN_ADD 1
+
 /* Global function, so the verifier checks it once rather than on every
  * iteration of the second pass loop, where the states of this (large) body
  * would not converge and the program would hit the complexity limit.
@@ -268,6 +285,10 @@ proc_scan_task(struct task_struct *task __arg_trusted, struct proc_scan_heap *he
 	const struct cred *cred;
 	__u32 pid, flags = 0;
 	long err;
+
+	/* the exec/fork hooks already track this process */
+	if (EXECVE_MAP_TASK_STORAGE && task_storage_get(&execve_map, task, 0, 0))
+		return 0;
 
 	pid = BPF_CORE_READ(task, tgid);
 
@@ -288,6 +309,7 @@ proc_scan_task(struct task_struct *task __arg_trusted, struct proc_scan_heap *he
 	 */
 	cred = BPF_CORE_READ(task, real_cred);
 	__get_caps(&value->caps, cred);
+	proc_scan_read_cred(cred, &heap->entry);
 
 	heap->exe.len = 0;
 	heap->exe.error = 0;
@@ -299,6 +321,11 @@ proc_scan_task(struct task_struct *task __arg_trusted, struct proc_scan_heap *he
 	}
 	copy_exe_to_bin(&heap->exe, &value->bin);
 	__bpf_memcpy_builtin(&value->args, &heap->args, sizeof(value->args));
+
+	if (EXECVE_MAP_TASK_STORAGE) {
+		heap->flags = flags;
+		return PROC_SCAN_ADD;
+	}
 
 	/* Processes are handled in fork order, so the parent was already added
 	 * unless the process got reparented.
@@ -317,7 +344,49 @@ proc_scan_task(struct task_struct *task __arg_trusted, struct proc_scan_heap *he
 		STATS_INC(execve_map_stats, COUNT);
 	}
 
-	return proc_scan_record(task, cred, heap, flags);
+	return proc_scan_record(task, heap, flags);
+}
+
+/* Global function for the same reason as proc_scan_task(). */
+__attribute__((noinline)) int
+proc_scan_record_task(struct task_struct *task __arg_trusted, struct proc_scan_heap *heap __arg_nonnull)
+{
+	return proc_scan_record(task, heap, heap->flags);
+}
+
+/* Adds the entry filled by proc_scan_task() to the task storage execve_map,
+ * and records the process.
+ *
+ * It runs from the second pass loop, under the RCU read lock: the verifier
+ * only lets us walk task->real_parent there and makes the entry allocation
+ * atomic, as needed under RCU. The global functions are verified on their own,
+ * outside the lock.
+ */
+FUNC_INLINE long proc_scan_add(struct task_struct *task, struct proc_scan_heap *heap)
+{
+	struct execve_map_value *value = &heap->value;
+	struct execve_map_value *curr;
+
+	/* Processes are handled in fork order, so the parent was already added
+	 * unless the process got reparented.
+	 */
+	set_in_init_tree(value, execve_map_task_get(*_(&task->real_parent)));
+
+	/* An entry created by the exec/fork hooks in the meantime is returned
+	 * as is, the value is only used to initialize a new entry. That matches
+	 * BPF_NOEXIST on the hash map.
+	 */
+	curr = task_storage_get(&execve_map, task, value, BPF_LOCAL_STORAGE_GET_F_CREATE);
+	if (!curr) {
+		STATS_INC(execve_map_stats, EUPDATE);
+		heap->flags |= PROC_SCAN_NOT_IN_MAP;
+	} else if (curr->key.ktime != value->key.ktime) {
+		return 0;
+	} else {
+		STATS_INC(execve_map_stats, COUNT);
+	}
+
+	return proc_scan_record_task(task, heap);
 }
 
 SEC("syscall")
@@ -386,6 +455,8 @@ int proc_scan(void *ctx)
 		proc_scan_args(task, heap);
 		bpf_rcu_read_lock();
 		err = proc_scan_task(task, heap);
+		if (err == PROC_SCAN_ADD)
+			err = proc_scan_add(task, heap);
 		bpf_rcu_read_unlock();
 		bpf_task_release(task);
 		/* the process could not be recorded, the scan is incomplete */
