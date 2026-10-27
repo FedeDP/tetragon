@@ -29,6 +29,23 @@ FUNC_INLINE void execve_map_delete(__u32 pid)
 	execve_map_hash_delete(pid);
 }
 
+/* Only task storage needs a task to walk the parents from, see
+ * execve_map_get_ancestor().
+ */
+FUNC_INLINE struct task_struct *execve_map_walk_start(void)
+{
+	return 0;
+}
+
+/* Returns the entry of the process with the given pid, as found through the
+ * pkey of another entry. The task is only used with task storage.
+ */
+FUNC_INLINE struct execve_map_value *
+execve_map_get_ancestor(struct task_struct **task, __u32 pid)
+{
+	return execve_map_hash_get_noinit(pid);
+}
+
 struct {
 	__uint(type, BPF_MAP_TYPE_LRU_HASH);
 	__uint(max_entries, 1);
