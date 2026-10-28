@@ -302,7 +302,7 @@ proc_scan_task(struct task_struct *task __arg_trusted, struct proc_scan_heap *he
 		return 0;
 
 	/* the exec/fork hooks already track this process */
-	if (task_storage_get(&execve_map, task, 0, 0))
+	if (task_storage_get(&execve_map_ts, task, 0, 0))
 		return 0;
 
 	pid = BPF_CORE_READ(task, tgid);
@@ -369,7 +369,7 @@ FUNC_INLINE long proc_scan_add(struct task_struct *task, struct proc_scan_heap *
 	/* An entry created by the exec/fork hooks in the meantime is returned
 	 * as is, the value is only used to initialize a new entry.
 	 */
-	curr = task_storage_get(&execve_map, task, value, BPF_LOCAL_STORAGE_GET_F_CREATE);
+	curr = task_storage_get(&execve_map_ts, task, value, BPF_LOCAL_STORAGE_GET_F_CREATE);
 	if (!curr) {
 		STATS_INC(execve_map_stats, EUPDATE);
 		heap->flags |= PROC_SCAN_NOT_IN_MAP;
@@ -396,7 +396,7 @@ FUNC_INLINE void proc_scan_check(struct proc_scan_entry *entry)
 		return;
 	}
 
-	curr = task_storage_get(&execve_map, task, 0, 0);
+	curr = task_storage_get(&execve_map_ts, task, 0, 0);
 	if (!curr || curr->key.ktime != entry->ktime)
 		entry->flags |= PROC_SCAN_STALE;
 
