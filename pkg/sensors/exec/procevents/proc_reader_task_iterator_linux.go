@@ -28,8 +28,8 @@ import (
 const (
 	ProcScanKthread  = 0x1
 	ProcScanCwdError = 0x2
-	// ProcScanNotInMap is set if the process could not be added to
-	// execve_map, i.e. the map is full.
+	// ProcScanNotInMap is set if the execve_map entry of the process could
+	// not be allocated.
 	ProcScanNotInMap = 0x4
 	// ProcScanCwdPathComponents is set if the cwd is truncated, i.e. it
 	// has more components than the BPF path resolution supports.
