@@ -11,6 +11,9 @@
 
 #include "execve_map_hash.h"
 
+/* No task storage, execve_map is always a hash map. */
+#define EXECVE_MAP_TASK_STORAGE 0
+
 FUNC_INLINE struct execve_map_value *execve_map_get(__u32 pid)
 {
 	return execve_map_hash_get(pid);

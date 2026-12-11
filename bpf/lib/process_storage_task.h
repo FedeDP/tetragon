@@ -9,22 +9,118 @@
  * the hash map variant, which must expose the same API.
  */
 
-/* The execve_map is still a hash map. */
+/* The execve_map is a hash map unless EXECVE_MAP_TASK_STORAGE is set, get
+ * its definition and helpers.
+ */
 #include "execve_map_hash.h"
 
+/* When EXECVE_MAP_TASK_STORAGE is set, userspace turns execve_map into a task
+ * storage map: the entry of a process lives on its thread group leader, so it
+ * is released by the kernel together with the task, but it can only be reached
+ * through the task itself, see execve_map_task_get(). The entry of the idle
+ * tasks (pid 0) is kept in execve_map_kernel, as there is one idle task per cpu.
+ */
+#define EXECVE_MAP_TASK_STORAGE CONFIG(EXECVE_TASK_STORAGE)
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct execve_map_value);
+} execve_map_kernel SEC(".maps");
+
+/* Returns the execve_map entry of the process @task belongs to, the task
+ * storage helpers need a BTF pointer to it.
+ */
+FUNC_INLINE struct execve_map_value *execve_map_task_get(struct task_struct *task)
+{
+	struct task_struct *leader;
+	__u32 zero = 0;
+
+	if (!task)
+		return 0;
+	if (!*_(&task->tgid))
+		return map_lookup_elem(&execve_map_kernel, &zero);
+	leader = *_(&task->group_leader);
+	if (!leader)
+		return 0;
+	return task_storage_get(&execve_map, leader, 0, 0);
+}
+
+/* Same as execve_map_task_get(), but it creates a zeroed entry if the process
+ * has none.
+ */
+FUNC_INLINE struct execve_map_value *execve_map_task_get_init(struct task_struct *task)
+{
+	struct execve_map_value *event;
+	struct task_struct *leader;
+
+	event = execve_map_task_get(task);
+	if (event || !task)
+		return event;
+	leader = *_(&task->group_leader);
+	if (!leader)
+		return 0;
+	event = task_storage_get(&execve_map, leader, 0, BPF_LOCAL_STORAGE_GET_F_CREATE);
+	if (event) {
+		STATS_INC(execve_map_stats, COUNT);
+	} else {
+		/* -ENOMEM or -EBUSY on recursion */
+		STATS_INC(execve_map_stats, EUPDATE);
+	}
+	return event;
+}
+
+/* With task storage, only the entry of the current process can be looked up
+ * by pid, there is no entry for any other pid.
+ */
+FUNC_INLINE struct task_struct *execve_map_current(__u32 pid)
+{
+	struct task_struct *task = (struct task_struct *)get_current_task_btf();
+
+	if (*_(&task->tgid) != pid)
+		return 0;
+	return task;
+}
+
+/* The verifier drops the branch the rodata EXECVE_MAP_TASK_STORAGE value rules
+ * out, so the hash map path stays as it is.
+ */
 FUNC_INLINE struct execve_map_value *execve_map_get(__u32 pid)
 {
-	return execve_map_hash_get(pid);
+	if (!EXECVE_MAP_TASK_STORAGE)
+		return execve_map_hash_get(pid);
+	return execve_map_task_get_init(execve_map_current(pid));
 }
 
 FUNC_INLINE struct execve_map_value *execve_map_get_noinit(__u32 pid)
 {
-	return execve_map_hash_get_noinit(pid);
+	if (!EXECVE_MAP_TASK_STORAGE)
+		return execve_map_hash_get_noinit(pid);
+	return execve_map_task_get(execve_map_current(pid));
 }
 
 FUNC_INLINE void execve_map_delete(__u32 pid)
 {
-	execve_map_hash_delete(pid);
+	struct task_struct *task;
+	long err;
+
+	if (!EXECVE_MAP_TASK_STORAGE) {
+		execve_map_hash_delete(pid);
+		return;
+	}
+
+	task = execve_map_current(pid);
+	if (task)
+		task = *_(&task->group_leader);
+	if (!task)
+		return;
+	err = task_storage_delete(&execve_map, task);
+	if (!err) {
+		STATS_DEC(execve_map_stats, COUNT);
+	} else {
+		STATS_INC(execve_map_stats, EDELETE);
+	}
 }
 
 /* With task storage the entry lives on the thread group leader task and it is
