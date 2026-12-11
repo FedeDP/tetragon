@@ -9,6 +9,24 @@
  * the hash map variant, which must expose the same API.
  */
 
+/* The execve_map is still a hash map. */
+#include "execve_map_hash.h"
+
+FUNC_INLINE struct execve_map_value *execve_map_get(__u32 pid)
+{
+	return execve_map_hash_get(pid);
+}
+
+FUNC_INLINE struct execve_map_value *execve_map_get_noinit(__u32 pid)
+{
+	return execve_map_hash_get_noinit(pid);
+}
+
+FUNC_INLINE void execve_map_delete(__u32 pid)
+{
+	execve_map_hash_delete(pid);
+}
+
 /* With task storage the entry lives on the thread group leader task and it is
  * released by the kernel together with it, so no sizing or eviction is needed.
  */

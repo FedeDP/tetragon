@@ -9,6 +9,23 @@
  * the task storage variant, which must expose the same API.
  */
 
+#include "execve_map_hash.h"
+
+FUNC_INLINE struct execve_map_value *execve_map_get(__u32 pid)
+{
+	return execve_map_hash_get(pid);
+}
+
+FUNC_INLINE struct execve_map_value *execve_map_get_noinit(__u32 pid)
+{
+	return execve_map_hash_get_noinit(pid);
+}
+
+FUNC_INLINE void execve_map_delete(__u32 pid)
+{
+	execve_map_hash_delete(pid);
+}
+
 struct {
 	__uint(type, BPF_MAP_TYPE_LRU_HASH);
 	__uint(max_entries, 1);
