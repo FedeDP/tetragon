@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/cilium/tetragon/cmd/tetra/common"
 	"github.com/cilium/tetragon/pkg/bpf"
+	"github.com/cilium/tetragon/pkg/bugtool"
 	"github.com/cilium/tetragon/pkg/defaults"
 	"github.com/cilium/tetragon/pkg/dump"
 	"github.com/cilium/tetragon/pkg/errmetrics"
@@ -53,18 +55,25 @@ func NewDumpCommand() *cobra.Command {
 }
 
 func execveMapCmd() *cobra.Command {
-	mapFname := filepath.Join(defaults.DefaultMapRoot, defaults.DefaultMapPrefix, base.ExecveMap.Name)
+	var mapFname, procFS string
+
 	ret := &cobra.Command{
 		Use:   "execve",
 		Short: "dump execve map",
-		Args:  cobra.ExactArgs(0),
+		Long: `Dump the execve map.
+
+When the execve map is a task storage map, it can't be iterated: the entries
+of the running processes are looked up instead, through the execve_map_access
+program of the agent, which must be running.`,
+		Args: cobra.ExactArgs(0),
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return dumpExecveMap(cmd, mapFname)
+			return dumpExecveMap(cmd, mapFname, procFS)
 		},
 	}
 
 	flags := ret.Flags()
-	flags.StringVar(&mapFname, "map-fname", mapFname, "execve map filename")
+	flags.StringVar(&mapFname, "map-fname", "", "execve map filename (default: the pinned execve map in use, in the map directory of the agent)")
+	flags.StringVar(&procFS, "procfs", "", "host procfs, to list the processes of a task storage execve map (default: the procfs of the agent, /proc if unknown)")
 
 	return ret
 }
@@ -87,7 +96,49 @@ func policyfilterCmd() *cobra.Command {
 	return ret
 }
 
-func dumpExecveMap(cmd *cobra.Command, fname string) error {
+// agentInitInfo returns the init info saved by the agent, or nil if it's not
+// available, e.g. when tetra doesn't run alongside the agent.
+func agentInitInfo() *bugtool.InitInfo {
+	if _, err := os.Stat(defaults.InitInfoFile); err != nil {
+		return nil
+	}
+	info, err := bugtool.LoadInitInfo()
+	if err != nil {
+		return nil
+	}
+	return info
+}
+
+// execveMapPin returns the pin of the execve map in use under the agent map
+// directory: the task storage one if it exists, the hash one otherwise. tetra
+// doesn't run in the agent, so it can't know the mode from the base sensor
+// setup.
+func execveMapPin(info *bugtool.InitInfo) string {
+	dir := filepath.Join(defaults.DefaultMapRoot, defaults.DefaultMapPrefix)
+	if info != nil && info.MapDir != "" {
+		dir = info.MapDir
+	}
+	tsPin := filepath.Join(dir, execvemap.TaskStorageMapName)
+	if _, err := os.Stat(tsPin); err == nil {
+		return tsPin
+	}
+	return filepath.Join(dir, execvemap.HashMapName)
+}
+
+// agentProcFS returns the procfs the agent reads the host processes from, or
+// /proc if it's not known.
+func agentProcFS(info *bugtool.InitInfo) string {
+	if info != nil && info.ProcFS != "" {
+		return info.ProcFS
+	}
+	return "/proc"
+}
+
+func dumpExecveMap(cmd *cobra.Command, fname, procFS string) error {
+	info := agentInitInfo()
+	if fname == "" {
+		fname = execveMapPin(info)
+	}
 	m, err := ebpf.LoadPinnedMap(fname, &ebpf.LoadPinOptions{
 		ReadOnly: true,
 	})
@@ -96,17 +147,27 @@ func dumpExecveMap(cmd *cobra.Command, fname string) error {
 	}
 	defer m.Close()
 
-	data := make(map[execvemap.ExecveKey]execvemap.ExecveValue)
-	iter := m.Iterate()
-
-	var key execvemap.ExecveKey
-	var val execvemap.ExecveValue
-	for iter.Next(&key, &val) {
-		data[key] = val
+	// The task storage map entries are looked up by the execve_map_access
+	// program, pinned in the same bpf directory as the map.
+	var prog *ebpf.Program
+	if m.Type() == ebpf.TaskStorage {
+		if procFS == "" {
+			procFS = agentProcFS(info)
+		}
+		pin := base.ExecveMapAccessPin(filepath.Dir(fname))
+		prog, err = ebpf.LoadPinnedProgram(pin, nil)
+		if err != nil {
+			return fmt.Errorf("failed to open the execve_map_access program, is tetragon running? %w", err)
+		}
+		defer prog.Close()
 	}
 
-	if err := iter.Err(); err != nil {
-		return fmt.Errorf("error iterating execve map: %w", err)
+	data := make(map[execvemap.ExecveKey]execvemap.ExecveValue)
+	err = execvemap.ForEach(m, prog, procFS, func(pid uint32, v *execvemap.ExecveValue) {
+		data[execvemap.ExecveKey{Pid: pid}] = *v
+	})
+	if err != nil {
+		return fmt.Errorf("error reading execve map: %w", err)
 	}
 
 	if len(data) == 0 {

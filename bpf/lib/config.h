@@ -35,7 +35,8 @@ struct rodata_config {
 	__u8 PARENTS_MAP_ENABLED;
 	__u8 BPF_DEBUG_ENABLED;
 	__u8 KSYMS_MISSING;
-	__u8 pad[2];
+	__u8 EXECVE_TASK_STORAGE;
+	__u8 pad;
 };
 
 volatile const struct rodata_config rodata_config
