@@ -174,6 +174,8 @@ type config struct {
 	BPFDebugLog   bool
 
 	DisableBpfProcScan bool
+
+	DisableExecveMapTaskStorage bool
 }
 
 // ValidateMapSize checks that a map's maximum entry count is positive and fits
