@@ -56,6 +56,8 @@ type InitInfo struct {
 	MaxRecvSize int    `json:"max_recv_size"`
 	PID         int    `json:"pid"`
 	LogFile     string `json:"log_file"`
+	// ProcFS is the procfs the agent reads the host processes from.
+	ProcFS string `json:"procfs"`
 }
 
 // LoadInitInfo returns the InitInfo by reading the info file from its default location

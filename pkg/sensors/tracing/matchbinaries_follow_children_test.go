@@ -211,35 +211,13 @@ func openMap(name string) (*ebpf.Map, error) {
 	return ret, nil
 }
 
-// forEachExecveMapEntry calls fn for each execve_map entry. A task storage
-// execve_map can't be iterated, so the entries of the running processes are
-// looked up instead.
-func forEachExecveMapEntry(m *ebpf.Map, fn func(val *execvemap.ExecveValue)) {
-	var val execvemap.ExecveValue
-
-	if m.Type() != ebpf.TaskStorage {
-		var key execvemap.ExecveKey
-
-		iter := m.Iterate()
-		for iter.Next(&key, &val) {
-			fn(&val)
-		}
-		return
-	}
-
-	entries, err := os.ReadDir("/proc")
-	if err != nil {
-		return
-	}
-	for _, e := range entries {
-		pid, err := strconv.ParseUint(e.Name(), 10, 32)
-		if err != nil {
-			continue
-		}
-		if execvemap.Lookup(m, uint32(pid), &val) == nil {
-			fn(&val)
-		}
-	}
+// forEachExecveMapEntry calls fn for each execve_map entry, see
+// execvemap.ForEach.
+func forEachExecveMapEntry(t *testing.T, m *ebpf.Map, fn func(val *execvemap.ExecveValue)) {
+	err := execvemap.ForEach(m, nil, "/proc", func(_ uint32, val *execvemap.ExecveValue) {
+		fn(val)
+	})
+	require.NoError(t, err, "failed to read execve_map")
 }
 
 // This test checks on properly updated execve_map after the
@@ -325,7 +303,7 @@ func TestMatchBinariesFollowChildrenUpdate(t *testing.T) {
 	// before "forks" fork-ed all the children to be sure we checked all of them.
 	for range 20 {
 		found = 0
-		forEachExecveMapEntry(hash, func(val *execvemap.ExecveValue) {
+		forEachExecveMapEntry(t, hash, func(val *execvemap.ExecveValue) {
 			// We need to ccount execve_map records with:
 			// - forks binary path
 			// - val.Binary.MBSet == 1
@@ -347,7 +325,7 @@ func TestMatchBinariesFollowChildrenUpdate(t *testing.T) {
 	require.NoError(t, err)
 
 	// Check that all "forks" processes are updated
-	forEachExecveMapEntry(hash, func(val *execvemap.ExecveValue) {
+	forEachExecveMapEntry(t, hash, func(val *execvemap.ExecveValue) {
 		if unix.ByteSliceToString(val.Binary.Path[:]) == forks {
 			require.Equal(t, uint64(0), val.Binary.MBSet, "Binary.MBSet_0")
 		}
@@ -424,7 +402,7 @@ func TestMatchBinariesFollowChildrenBeforePolicy(t *testing.T) {
 	// before "follow_children_1" fork-ed the children to be sure all of them started.
 	for range 20 {
 		found = 0
-		forEachExecveMapEntry(hash, func(val *execvemap.ExecveValue) {
+		forEachExecveMapEntry(t, hash, func(val *execvemap.ExecveValue) {
 			if unix.ByteSliceToString(val.Binary.Path[:]) == fc_1 {
 				found++
 			}
@@ -471,7 +449,7 @@ func TestMatchBinariesFollowChildrenBeforePolicy(t *testing.T) {
 	// Check that "follow_children_1" process is updated with new mbset bit.
 	for range 20 {
 		found = 0
-		forEachExecveMapEntry(hash, func(val *execvemap.ExecveValue) {
+		forEachExecveMapEntry(t, hash, func(val *execvemap.ExecveValue) {
 			if unix.ByteSliceToString(val.Binary.Path[:]) == fc_1 && val.Binary.MBSet == 1 {
 				found++
 			}
@@ -489,7 +467,7 @@ func TestMatchBinariesFollowChildrenBeforePolicy(t *testing.T) {
 	require.NoError(t, err)
 
 	// Check that all "forks" processes are updated
-	forEachExecveMapEntry(hash, func(val *execvemap.ExecveValue) {
+	forEachExecveMapEntry(t, hash, func(val *execvemap.ExecveValue) {
 		if unix.ByteSliceToString(val.Binary.Path[:]) == fc_1 {
 			require.Equal(t, uint64(0), val.Binary.MBSet, "Binary.MBSet_0")
 		}
