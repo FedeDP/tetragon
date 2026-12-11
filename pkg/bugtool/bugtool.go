@@ -628,14 +628,15 @@ func (s *bugtoolInfo) dumpPolicyFilterMap() error {
 }
 
 func (s *bugtoolInfo) addExecveMap() error {
-	// The bugtool doesn't run in the agent, so base.ExecveMap is always the
-	// hash map here. The task storage one can't be iterated.
-	if _, err := os.Stat(path.Join(s.info.MapDir, execvemap.TaskStorageMapName)); err == nil {
-		s.multiLog.Info("execve map is a task storage map, skipping dump")
-		return nil
+	// The bugtool doesn't run in the agent, so it can't know the execve map
+	// in use from the base sensor setup: it's the task storage one if it's
+	// pinned, the hash one otherwise.
+	name := execvemap.TaskStorageMapName
+	if _, err := os.Stat(path.Join(s.info.MapDir, name)); err != nil {
+		name = execvemap.HashMapName
 	}
 
-	fname := path.Join(s.info.MapDir, base.ExecveMap.Name)
+	fname := path.Join(s.info.MapDir, name)
 	m, err := ebpf.LoadPinnedMap(fname, &ebpf.LoadPinOptions{
 		ReadOnly: true,
 	})
@@ -645,21 +646,32 @@ func (s *bugtoolInfo) addExecveMap() error {
 	}
 	defer m.Close()
 
-	iter := m.Iterate()
-
-	var key execvemap.ExecveKey
-	var val execvemap.ExecveValue
-	buff := new(bytes.Buffer)
-	for iter.Next(&key, &val) {
-		fmt.Fprintf(buff, "%d %+v\n", key, val)
+	// The task storage map entries are looked up by the execve_map_access
+	// program, for the processes in the agent procfs.
+	var prog *ebpf.Program
+	if m.Type() == ebpf.TaskStorage {
+		prog, err = ebpf.LoadPinnedProgram(base.ExecveMapAccessPin(s.info.MapDir), nil)
+		if err != nil {
+			s.multiLog.WithError(err).Warnf("failed to open the execve_map_access program")
+			return err
+		}
+		defer prog.Close()
+	}
+	procFS := s.info.ProcFS
+	if procFS == "" {
+		procFS = "/proc"
 	}
 
-	if err := iter.Err(); err != nil {
-		s.multiLog.WithError(err).Warnf("error iterating execve map")
+	buff := new(bytes.Buffer)
+	err = execvemap.ForEach(m, prog, procFS, func(pid uint32, v *execvemap.ExecveValue) {
+		fmt.Fprintf(buff, "%d %+v\n", execvemap.ExecveKey{Pid: pid}, *v)
+	})
+	if err != nil {
+		s.multiLog.WithError(err).Warnf("error reading execve map")
 		return err
 	}
 
-	filename := base.ExecveMap.Name + ".out"
+	filename := name + ".out"
 	s.multiLog.Infof("dumped execve map in %s", filename)
 	return s.tarAddBuff(filename, buff)
 }
