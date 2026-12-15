@@ -35,6 +35,7 @@ import (
 	"github.com/cilium/tetragon/pkg/option"
 	"github.com/cilium/tetragon/pkg/reader/namespace"
 	"github.com/cilium/tetragon/pkg/reader/notify"
+	"github.com/cilium/tetragon/pkg/sensors/base"
 	"github.com/cilium/tetragon/pkg/sensors/exec/execvemap"
 	testsensor "github.com/cilium/tetragon/pkg/sensors/test"
 	"github.com/cilium/tetragon/pkg/testutils"
@@ -210,6 +211,15 @@ func openMap(name string) (*ebpf.Map, error) {
 	return ret, nil
 }
 
+// forEachExecveMapEntry calls fn for each execve_map entry, see
+// execvemap.ForEach.
+func forEachExecveMapEntry(t *testing.T, m *ebpf.Map, fn func(val *execvemap.ExecveValue)) {
+	err := execvemap.ForEach(m, nil, "/proc", func(_ uint32, val *execvemap.ExecveValue) {
+		fn(val)
+	})
+	require.NoError(t, err, "failed to read execve_map")
+}
+
 // This test checks on properly updated execve_map after the
 // policy is added and removed. We do following:
 // - add tracing policy that has MatchBinaries on "forks" binary with FollowChildren
@@ -283,22 +293,17 @@ func TestMatchBinariesFollowChildrenUpdate(t *testing.T) {
 		cmd.Process.Wait()
 	})
 
-	hash, err := openMap("execve_map")
+	hash, err := openMap(base.GetExecveMap().Name)
 	require.NoError(t, err, "failed to open execve_map")
 	defer hash.Close()
 
-	var (
-		key   execvemap.ExecveKey
-		val   execvemap.ExecveValue
-		found int
-	)
+	var found int
 
 	// Check that all "forks" processes are updated. Let's wait (maximum 2 seconds)
 	// before "forks" fork-ed all the children to be sure we checked all of them.
 	for range 20 {
 		found = 0
-		iter := hash.Iterate()
-		for iter.Next(&key, &val) {
+		forEachExecveMapEntry(t, hash, func(val *execvemap.ExecveValue) {
 			// We need to ccount execve_map records with:
 			// - forks binary path
 			// - val.Binary.MBSet == 1
@@ -306,7 +311,7 @@ func TestMatchBinariesFollowChildrenUpdate(t *testing.T) {
 				val.Binary.MBSet == 1 {
 				found++
 			}
-		}
+		})
 		if found == count {
 			break
 		}
@@ -320,12 +325,11 @@ func TestMatchBinariesFollowChildrenUpdate(t *testing.T) {
 	require.NoError(t, err)
 
 	// Check that all "forks" processes are updated
-	iter := hash.Iterate()
-	for iter.Next(&key, &val) {
+	forEachExecveMapEntry(t, hash, func(val *execvemap.ExecveValue) {
 		if unix.ByteSliceToString(val.Binary.Path[:]) == forks {
 			require.Equal(t, uint64(0), val.Binary.MBSet, "Binary.MBSet_0")
 		}
-	}
+	})
 
 	// "forks" is terminated via .Cleanup above
 }
@@ -388,13 +392,9 @@ func TestMatchBinariesFollowChildrenBeforePolicy(t *testing.T) {
 		t.Fatalf("failed to run command %s: %v", cmd, err)
 	}
 
-	var (
-		key   execvemap.ExecveKey
-		val   execvemap.ExecveValue
-		found int
-	)
+	var found int
 
-	hash, err := openMap("execve_map")
+	hash, err := openMap(base.GetExecveMap().Name)
 	require.NoError(t, err, "failed to open execve_map")
 	defer hash.Close()
 
@@ -402,12 +402,11 @@ func TestMatchBinariesFollowChildrenBeforePolicy(t *testing.T) {
 	// before "follow_children_1" fork-ed the children to be sure all of them started.
 	for range 20 {
 		found = 0
-		iter := hash.Iterate()
-		for iter.Next(&key, &val) {
+		forEachExecveMapEntry(t, hash, func(val *execvemap.ExecveValue) {
 			if unix.ByteSliceToString(val.Binary.Path[:]) == fc_1 {
 				found++
 			}
-		}
+		})
 		if found >= 2 {
 			break
 		}
@@ -450,12 +449,11 @@ func TestMatchBinariesFollowChildrenBeforePolicy(t *testing.T) {
 	// Check that "follow_children_1" process is updated with new mbset bit.
 	for range 20 {
 		found = 0
-		iter := hash.Iterate()
-		for iter.Next(&key, &val) {
+		forEachExecveMapEntry(t, hash, func(val *execvemap.ExecveValue) {
 			if unix.ByteSliceToString(val.Binary.Path[:]) == fc_1 && val.Binary.MBSet == 1 {
 				found++
 			}
-		}
+		})
 		if found != 0 {
 			break
 		}
@@ -469,12 +467,11 @@ func TestMatchBinariesFollowChildrenBeforePolicy(t *testing.T) {
 	require.NoError(t, err)
 
 	// Check that all "forks" processes are updated
-	iter := hash.Iterate()
-	for iter.Next(&key, &val) {
+	forEachExecveMapEntry(t, hash, func(val *execvemap.ExecveValue) {
 		if unix.ByteSliceToString(val.Binary.Path[:]) == fc_1 {
 			require.Equal(t, uint64(0), val.Binary.MBSet, "Binary.MBSet_0")
 		}
-	}
+	})
 
 	// "forks" is terminated via .Cleanup above
 }

@@ -169,6 +169,8 @@ const (
 	KeyBpfDebugLog  = "bpf-debug-log"
 
 	KeyDisableBpfProcScan = "disable-bpf-proc-scan"
+
+	KeyDisableExecveMapTaskStorage = "disable-execve-map-task-storage"
 )
 
 const (
@@ -407,6 +409,12 @@ func ReadAndSetFlags() error {
 	}
 	Config.BPFDebugLog = viper.GetBool(KeyBpfDebugLog)
 	Config.DisableBpfProcScan = viper.GetBool(KeyDisableBpfProcScan)
+	Config.DisableExecveMapTaskStorage = viper.GetBool(KeyDisableExecveMapTaskStorage)
+	// The BPF process scan only works with the task storage execve_map.
+	if Config.DisableExecveMapTaskStorage && !Config.DisableBpfProcScan {
+		logger.GetLogger().Warn(fmt.Sprintf("Disabling BPF process scan as --%s is set", KeyDisableExecveMapTaskStorage))
+		Config.DisableBpfProcScan = true
+	}
 
 	warnIgnoredProcessCacheFlags(Config)
 
@@ -694,4 +702,5 @@ func AddFlags(flags *pflag.FlagSet) {
 	flags.Bool(KeyBpfDebugLog, false, "Enable forwarding BPF trace messages to tetragon log as info messages")
 
 	flags.Bool(KeyDisableBpfProcScan, false, "Disable BPF-based process scanning")
+	flags.Bool(KeyDisableExecveMapTaskStorage, false, "Use a hash map for execve_map instead of task storage. It also disables BPF-based process scanning, which needs task storage")
 }
